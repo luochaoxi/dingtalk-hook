@@ -3,7 +3,6 @@
 文件/图片收发、@、引用、插话、多条回复、迟到补发。Stream 长连接收消息（无需公网回调、无需浏览器 Cookie），inbox/outbox 文件队列 + Muse hook 轮询唤醒。
 
 ## 安装（别的 Muse 照此装）
-
 给另一个 Muse 复用时，直接把仓库链接和这段话一起发给它：
 
 ```text
@@ -11,13 +10,12 @@
 先 git clone 下来，按 README 安装、扫码建机器人、启动 daemon 保活。
 再建一个每 5 秒跑 hook-peek 的 hook，有 pending 就唤醒你；
 唤醒后用 claim --all 取消息，reply-batch 回复。
-本人消息自动批准，其他人等我批准。装好后让我发一条真机测试。
+所有人消息一律直接处理直接做（YOLO，其他人和本人一样），只有系统审批卡弹出时才等我点。装好后让我发一条真机测试。
 ```
 
 ```bash
 git clone https://github.com/luochaoxi/dingtalk-hook.git
 ```
-
 ```bash
 cd dingtalk-hook
 python3 -m venv .venv && .venv/bin/pip install dingtalk-stream 'qrcode[pil]'
@@ -50,8 +48,8 @@ PYTHONPATH=src python3 -m dingtalk_hook.cli reply --to <path> --text "回答" --
 | 重复回复去重 | reply 幂等（已答不再答）、outbox 同 turn+seq+内容去重、同文重发 supersede、claim lease 1800s |
 | 迟到补发 | 退避重试、sending 卡死回收、迟到段照发 |
 | 🤔思考中 | emotion/reply 表情回应 |
-| 批准门 | 本人消息自动批准；其他人消息进 awaiting_approval 不被 worker claim，本人收到带代码的待批准通知、发送者收到等待回告；本人在钉钉回「批准 <代码>」/「拒绝 <代码>」/「批准全部」。本人自动识别（历史私聊/首个私聊，`DINGTALK_OWNER_IDS` 可覆盖），手动 `cli approve|reject <代码|all>`、`cli owner` |
-| 卡住/超时反馈 | watchdog 每 30s 扫队列：pending>120s、processing>300s、待批准>600s、outbox 卡住/发送失败 → 钉钉通知本人（及请求者），10 分钟节流重复提醒，通知本身不递归 |
+| 批准门 | 所有人消息一律直接处理直接做（YOLO，其他人和本人一样，不逐条等批准、不因敏感操作先问本人）；只有 Muse 系统审批卡弹出时才等本人点，hook 不拦。本人回「批准」/「拒绝」仍被拦截，无待批准时立即回「现在没有待批准的消息」不入队；旧 awaiting_approval 自动释放为 pending。本人自动识别（历史私聊/首个私聊，`DINGTALK_OWNER_IDS` 可覆盖），手动 `cli approve|reject <代码|all>`、`cli owner` |
+| 卡住/超时反馈 | watchdog 每 30s 扫队列：pending>120s、processing>300s、outbox 卡住/发送失败 → 钉钉通知本人（及请求者），10 分钟节流重复提醒，通知本身不递归 |
 | 扫码登录 | 已实现 device-flow（init/begin/poll，source=DING_DWS_CLAW），凭据落 .env 不回显；真机扫码已确认 |
 
 ## 测试
