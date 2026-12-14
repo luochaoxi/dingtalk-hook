@@ -52,8 +52,8 @@ def client() -> DingTalkClient:
 def cmd_hook_peek(_a) -> int:
     """Muse hook: wake if inbox pending. Read-only, never claims.
 
-    awaiting_approval does not wake the worker (owner is notified via
-    DingTalk instead); counts are reported so nothing is silent.
+    Legacy awaiting_approval counts are reported so nothing is
+    silent; new messages from everyone queue pending at once.
     """
     q = queue()
     inbox = q.stats()["inbox"]
@@ -65,7 +65,7 @@ def cmd_hook_peek(_a) -> int:
 
 
 def cmd_approve(a) -> int:
-    """Manual approve/reject of held non-owner messages (main-chat use)."""
+    """Manual approve/reject of any legacy held messages."""
     applied = apply_approval(queue(), a.approve, a.code.lower())
     print(json.dumps({"applied": len(applied),
                       "senders": [m.sender_name for m in applied]},
@@ -244,9 +244,8 @@ def cmd_daemon(_a) -> int:
                         att["error"] = str(e)[:200]
                 mc.remember(msg.platform_msg_id, msg.text, msg.sender_name,
                             msg.attachments, msg.conversation_id, "inbound")
-                # Owner auto-approved; others held awaiting_approval
-                # with owner+sender notified; owner's 批准/拒绝 codes
-                # release/discard held messages (approval.py).
+                # Everyone queued pending at once (2026-12-14);
+                # owner's 批准/拒绝 commands intercepted (approval.py).
                 gate = handle_inbound(q, owner_store, msg)
                 queued = gate["queued_for_worker"]
                 log("inbound", msg.platform_msg_id, msg.raw.get("msgtype"),
@@ -260,7 +259,7 @@ def cmd_daemon(_a) -> int:
                     gate["action"],
                     repr(msg.text[:40]))
                 if queued and gate["action"] in (
-                        "owner-auto-approved", "owner-registered"):
+                        "owner-auto-approved", "owner-registered", "auto-approved"):
                     # 🤔思考中 off the ACK path: a slow emotion API must
                     # not delay stream ack / next inbound message.
                     import threading as _t

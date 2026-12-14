@@ -1,17 +1,19 @@
-"""Owner auto-approval, others wait for approval, stuck/timeout feedback.
+"""Everyone auto-processed, owner commands, stuck/timeout feedback.
 
-Rules (user-approved 2026-12-12):
-- Owner's own messages: auto-approved, queued for the worker at once.
-- Anyone else: held in `awaiting_approval` (never claimed by the
-  worker), the owner gets a DingTalk notice with an approve/reject
-  code, and the sender gets a "waiting for approval" reply — nobody
-  is left in silence.
-- Owner replies `批准 <code>` / `拒绝 <code>` (or 批准全部/拒绝全部)
-  in DingTalk; approval releases the held message to `pending`.
-- Watchdog: inbox pending/processing, awaiting-approval reminders and
-  outbox stuck/failed past thresholds notify the owner (and the
-  requester where different), throttled so it cannot spam, and
-  notification messages themselves never trigger more notifications.
+Rules (user-corrected 2026-12-14, superseding 2026-12-12):
+- Everyone's messages (owner and anyone else) are queued `pending`
+  for the worker at once — no per-message owner approval.
+- Only operations that truly need system approval notify the owner;
+  that is Muse's own approval flow, the hook does not gate it.
+- Owner 批准/拒绝 commands are still intercepted (legacy held
+  messages / manual control); with nothing held they immediately
+  reply 「现在没有待批准的消息」 and are never queued (fixes the
+  bare-批准 stuck bug). Legacy `awaiting_approval` messages are
+  released to `pending`.
+- Watchdog: inbox pending/processing and outbox stuck/failed past
+  thresholds notify the owner (and the requester where different),
+  throttled so it cannot spam, and notification messages themselves
+  never trigger more notifications.
 
 Owner identity: DINGTALK_OWNER_IDS env (comma-separated sender ids)
 wins; otherwise inferred from private-chat history (the scan-code
@@ -186,23 +188,40 @@ def apply_approval(q: FileQueue, approve: bool, code: str) -> list[Message]:
     return done
 
 
+def release_legacy_awaiting(q: FileQueue) -> int:
+    """Pre-2026-12-14 held messages: release to pending, never stuck."""
+    n = 0
+    for p, m in awaiting(q):
+        m.state = "pending"
+        q._rewrite(p, m)
+        n += 1
+    return n
+
+
 def handle_inbound(q: FileQueue, owner: OwnerStore, msg: Message) -> dict:
-    """Gate one inbound message. Returns {action, queued_for_worker}."""
+    """Queue one inbound message. Returns {action, queued_for_worker}."""
     if q.seen(msg.platform_msg_id):
         return {"action": "dup", "queued_for_worker": False}
+    release_legacy_awaiting(q)
     owner.infer_from_history(q)
     if not owner.owner_ids and owner.register_first_private(msg):
         q.enqueue_inbox(msg)
         notify_sender(q, msg,
-                      "✅ 已将你设为本人：你的消息自动批准处理；"
-                      "其他人的消息会先等你批准。", "owner-registered")
+                      "✅ 已将你设为本人：所有人消息自动处理，"
+                      "真需要审批的操作再通知你。", "owner-registered")
         return {"action": "owner-registered", "queued_for_worker": True}
     if owner.is_owner(msg):
         owner.remember_owner(msg)
         cmd = parse_approval_command(msg.text)
-        held = awaiting(q)
-        if cmd and (cmd[1] or held):
+        if cmd:
             approve, code = cmd
+            held = awaiting(q)
+            if not held:
+                notify_sender(q, msg, "现在没有待批准的消息",
+                              "approval-none")
+                q.mark_seen(msg.platform_msg_id)
+                return {"action": "approval-none",
+                        "queued_for_worker": False, "applied": 0}
             if not code and len(held) > 1:
                 codes = "、".join(m.id[:6] for _p, m in held)
                 notify_sender(q, msg,
@@ -233,21 +252,11 @@ def handle_inbound(q: FileQueue, owner: OwnerStore, msg: Message) -> dict:
                     "applied": len(applied)}
         q.enqueue_inbox(msg)
         return {"action": "owner-auto-approved", "queued_for_worker": True}
-    # Anyone else: hold, tell owner, tell sender. Never silent.
-    msg.state = "awaiting_approval"
+    # Anyone else: queued at once too (2026-12-14). Only operations
+    # that truly need system approval notify the owner, via Muse's
+    # own approval flow — the hook does not gate messages.
     q.enqueue_inbox(msg)
-    where = "群聊" if msg.conversation_type == "group" else "私聊"
-    preview = (msg.text or "").strip().replace("\n", " ")[:80] or \
-        ("[图片/文件]" if msg.attachments else "[空消息]")
-    code = msg.id[:6]
-    notified = notify_owner(
-        q, owner,
-        f"⏳ 待批准：{msg.sender_name or '有人'} 在{where}说：{preview}\n"
-        f"回复「批准 {code}」处理，或「拒绝 {code}」丢弃。",
-        "awaiting-approval", f"notify-{msg.id}")
-    notify_sender(q, msg, "⏳ 已收到，等待主人批准后处理。", "awaiting")
-    return {"action": "awaiting-approval", "queued_for_worker": False,
-            "code": code, "owner_notified": notified}
+    return {"action": "auto-approved", "queued_for_worker": True}
 
 
 class Watchdog:
@@ -277,6 +286,7 @@ class Watchdog:
     def scan(self, q: FileQueue, owner: OwnerStore,
              now: Optional[float] = None) -> list[str]:
         now = now or time.time()
+        release_legacy_awaiting(q)
         logs: list[str] = []
         live_keys: set[str] = set()
 
@@ -310,11 +320,6 @@ class Watchdog:
                 alert(f"inbox:{m.id}:processing",
                       f"⚠️ 超时：{who} 的消息处理中已 {mins} 分钟未回复：{preview}",
                       m, f"⏳ 还在处理中，已等待 {mins} 分钟，没有丢，请稍等。")
-            elif m.state == "awaiting_approval" and age > self.awaiting_s:
-                alert(f"inbox:{m.id}:awaiting",
-                      f"⏳ 仍待批准（{mins} 分钟）：{who}：{preview}\n"
-                      f"回复「批准 {m.id[:6]}」或「拒绝 {m.id[:6]}」。",
-                      m, "⏳ 仍在等待主人批准。")
         for _p, m in q._list("outbox"):
             if (m.raw or {}).get("notify"):
                 continue  # notifications never notify about themselves
