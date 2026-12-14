@@ -148,6 +148,36 @@ def notify_owner(q: FileQueue, owner: OwnerStore, text: str, kind: str,
     return True
 
 
+def notify_owner_proactive(q: FileQueue, owner: OwnerStore,
+                           chunks: list[str], files: list[str],
+                           turn: str) -> int:
+    """Proactive push to owner's private chat (Muse-initiated).
+
+    The hook cannot see Muse's own proactive messages (no gateway
+    connection); Muse calls `cli notify` itself, e.g. from a
+    scheduled task, and the daemon sender delivers via the same
+    proactive API path as replies. Returns segments queued, 0 if
+    no owner notify target is known yet.
+    """
+    t = owner.notify_target()
+    if not t:
+        return 0
+    n = 0
+    for i, chunk in enumerate(chunks):
+        m = _notify_msg(t, chunk, "proactive", turn)
+        m.seq = i
+        q.enqueue_outbox(m); n += 1
+    for j, f in enumerate(files):
+        kind = "image" if Path(f).suffix.lower() in (
+            ".png", ".jpg", ".jpeg", ".gif", ".webp") else "file"
+        m = _notify_msg(t, "", "proactive", turn)
+        m.seq = len(chunks) + j
+        m.attachments = [{"kind": kind, "path": str(Path(f).resolve()),
+                          "name": Path(f).name}]
+        q.enqueue_outbox(m); n += 1
+    return n
+
+
 def notify_sender(q: FileQueue, msg: Message, text: str, kind: str) -> None:
     q.enqueue_outbox(_notify_msg(
         {"sender_id": msg.sender_id, "conversation_id": msg.conversation_id,
