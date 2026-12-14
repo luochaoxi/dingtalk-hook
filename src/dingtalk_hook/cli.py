@@ -1,4 +1,4 @@
-"""CLI: daemon | supervise | hook-peek | claim | reply | send-file | stats | qr
+"""CLI: daemon | supervise | hook-peek | claim | reply | notify | stats | qr
 
 Credentials come from env DINGTALK_APP_KEY / DINGTALK_APP_SECRET, filled by
 the user in .env (never in chat). Runtime dir: DINGTALK_HOOK_HOME or
@@ -13,7 +13,8 @@ import sys
 import time
 from pathlib import Path
 
-from .approval import OwnerStore, Watchdog, apply_approval, handle_inbound
+from .approval import (OwnerStore, Watchdog, apply_approval,
+                       handle_inbound, notify_owner_proactive)
 from .dingtalk import DingTalkClient, chunk_text, detect_control, parse_inbound
 from .msgcache import MessageCache
 from .queue import FileQueue, Message
@@ -187,6 +188,42 @@ def cmd_reply(a) -> int:
             superseded = q.supersede_duplicates(src)
     print(json.dumps({"queued": len(chunks) + len(a.file or []),
                       "superseded": superseded}))
+    return 0
+
+
+def cmd_notify(a) -> int:
+    """Proactive push to owner's DingTalk private chat.
+
+    Hook cannot see Muse proactive messages; Muse calls this itself
+    (scheduled task / reminder) and daemon delivers. --text inline,
+    --text-file for long text, --file attachment (repeatable).
+    """
+    text = a.text or ""
+    if getattr(a, "text_file", ""):
+        text = Path(a.text_file).read_text()
+    files = list(a.file or [])
+    if not text.strip() and not files:
+        print(json.dumps({"queued": 0, "error": "empty: give --text/--text-file/--file"},
+                         ensure_ascii=False))
+        return 2
+    for f in files:
+        if not Path(f).exists():
+            print(json.dumps({"queued": 0, "error": f"file not found: {f}"},
+                             ensure_ascii=False))
+            return 2
+    q = queue()
+    owner = OwnerStore(home() / "runtime")
+    owner.infer_from_history(q)
+    import uuid
+    turn = f"proactive-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    chunks = chunk_text(text) if text.strip() else []
+    n = notify_owner_proactive(q, owner, chunks, files, turn)
+    if not n:
+        print(json.dumps({"queued": 0,
+                          "error": "owner notify target unknown: owner must private-chat the bot once first"},
+                         ensure_ascii=False))
+        return 2
+    print(json.dumps({"queued": n, "turn": turn}, ensure_ascii=False))
     return 0
 
 
@@ -453,6 +490,12 @@ def main(argv=None) -> int:
     r.add_argument("--text", default="")
     r.add_argument("--file", action="append", default=[])
     r.set_defaults(fn=cmd_reply)
+    nt = sub.add_parser("notify", help="proactive push to owner private chat")
+    nt.add_argument("--text", default="")
+    nt.add_argument("--text-file", default="", help="read text from file")
+    nt.add_argument("--file", action="append", default=[],
+                    help="attachment path (repeatable)")
+    nt.set_defaults(fn=cmd_notify)
     a = ap.parse_args(argv)
     return a.fn(a)
 
